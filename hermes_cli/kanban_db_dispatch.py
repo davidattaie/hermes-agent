@@ -233,6 +233,14 @@ def note_stuck_tick(
         recovered = not ready_pending and not paused
         healthy = (paused or spawned or not ready_pending
                    or any(res is not None and res.capacity_full for res in results))
+        ids: list[str] = []
+        if not healthy:
+            # Cards waiting on their own profile's cap are queued, not stuck.
+            # With nothing left to name, no episode runs or accumulates.
+            capped = {tid for res in results if res is not None
+                      for tid, *_ in res.skipped_per_profile_capped}
+            ids = [tid for tid in _stuck_ids(board) if tid not in capped]
+            healthy = not ids
         # Explicit machine-global main DB: never route incidents to an ambient
         # current board or a worker-pinned project DB.
         with _kbc.connect_closing(_kb.kanban_home() / "kanban.db") as conn:
@@ -272,7 +280,7 @@ def note_stuck_tick(
                     (board, started, ticks, incident_id),
                 )
                 if ticks >= threshold and not incident_id:
-                    _raise_stuck_incident(conn, board, started, ticks, results)
+                    _raise_stuck_incident(conn, board, started, ticks, ids, results)
                 return ticks
     except Exception:
         _kb._log.exception("kanban dispatcher: stuck incident update failed for board %s", board)
@@ -281,7 +289,7 @@ def note_stuck_tick(
 
 def _raise_stuck_incident(
     conn: sqlite3.Connection, board: str, started: str, ticks: int,
-    results: list[Optional[DispatchResult]],
+    ids: list[str], results: list[Optional[DispatchResult]],
 ) -> None:
     """Create the episode's card unless it would repeat an earlier one.
 
@@ -289,11 +297,6 @@ def _raise_stuck_incident(
     """
     from datetime import UTC, datetime
 
-    # Cards waiting on their own profile's concurrency cap are queued, not stuck.
-    capped = {tid for res in results if res is not None for tid, *_ in res.skipped_per_profile_capped}
-    ids = [tid for tid in _stuck_ids(board) if tid not in capped]
-    if not ids:
-        return
     last = conn.execute(
         "SELECT reported_incident, reported_ids, reported_at FROM dispatcher_stuck_episodes "
         "WHERE board = ?", (board,),
