@@ -190,8 +190,7 @@ def test_dispatch_reports_capacity_full(caps):
 def test_busy_board_does_not_hide_a_stuck_board(monkeypatch):
     from gateway import kanban_watchers as watchers
     from gateway.kanban_watchers_dispatcher import _KanbanDispatcher
-    from hermes_cli.kanban_db_boards import create_board
-    create_board("busy")
+    kb.create_board("busy")
     class Runner(watchers.GatewayKanbanWatchersMixin):
         _running = True
         ticks = 0
