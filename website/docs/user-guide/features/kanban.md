@@ -30,8 +30,9 @@ checkpoint; their iteration warning remains opt-in.
 
 Both the embedded gateway dispatcher and standalone daemon retain their warning
 logs and escalate after **12 consecutive ticks** with pending ready work and no
-successful spawn on that board. Ticks where the only hold is a concurrency cap
-(busy workers) do not count. One incident per board/episode is created on the **main
+successful spawn on that board. Cards waiting only on a concurrency cap (busy
+workers), unassigned cards, control-plane lanes and incident cards themselves
+are not reported, and an episode with nothing left to name raises no card. One incident per board/episode is created on the **main
 (`default`) board**, assigned to `olly`. It records the board, ready/review card
 ids, latest suppression reason, consecutive tick count, and first-stuck UTC ISO
 timestamp. Gateway detection retains its existing spawnable-ready/review probe;
