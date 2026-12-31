@@ -192,13 +192,22 @@ STUCK_INCIDENT_THRESHOLD = 12
 STUCK_INCIDENT_REPEAT_SECONDS = 86400
 
 
-def _capacity_wait(results: Iterable[Optional[DispatchResult]]) -> bool:
-    """True when every tick held work back only because workers are busy."""
-    seen = [res for res in results if res is not None]
-    return bool(seen) and all(
-        res.capacity_full or (res.skipped_per_profile_capped and not res.respawn_guarded)
-        for res in seen
-    )
+def _stuck_ids(board: str) -> list[str]:
+    """Unclaimed ready/review cards this dispatcher would spawn for, by id.
+
+    Unassigned cards, control-plane lanes and our own incident cards are left
+    out. Raises when the board cannot be read, so a failed probe is never
+    mistaken for an empty queue.
+    """
+    exists = _profile_exists_fn()
+    statuses = "('ready', 'review')" if review_dispatch_enabled() else "('ready')"
+    with _kbc.connect_closing(board=board) as source:
+        rows = source.execute(
+            f"SELECT id, assignee FROM tasks WHERE status IN {statuses} AND claim_lock IS NULL "
+            "AND assignee IS NOT NULL "
+            "AND COALESCE(idempotency_key, '') NOT LIKE 'dispatcher-stuck:%' ORDER BY id"
+        ).fetchall()
+    return [r["id"] for r in rows if exists is None or exists(r["assignee"])]
 
 
 def note_stuck_tick(
@@ -222,7 +231,8 @@ def note_stuck_tick(
         )
         results = list(results)
         recovered = not ready_pending and not paused
-        healthy = paused or spawned or not ready_pending or _capacity_wait(results)
+        healthy = (paused or spawned or not ready_pending
+                   or any(res is not None and res.capacity_full for res in results))
         # Explicit machine-global main DB: never route incidents to an ambient
         # current board or a worker-pinned project DB.
         with _kbc.connect_closing(_kb.kanban_home() / "kanban.db") as conn:
@@ -234,8 +244,12 @@ def note_stuck_tick(
             select = "SELECT * FROM dispatcher_stuck_episodes WHERE board = ?"
             if healthy:
                 row = conn.execute(select, (board,)).fetchone()
-                if row and (row["ticks"] or (recovered and row["reported_ids"] is not None)):
-                    forget = ", reported_ids = NULL" if recovered else ""
+                # The probe reports False on errors too: forget what was
+                # reported only when the board is verifiably empty.
+                emptied = (recovered and row is not None and row["reported_ids"] is not None
+                           and not _stuck_ids(board))
+                if row and (row["ticks"] or emptied):
+                    forget = ", reported_ids = NULL" if emptied else ""
                     with _kbc.write_txn(conn):
                         conn.execute(
                             f"UPDATE dispatcher_stuck_episodes SET ticks = 0, incident_id = NULL{forget} "
@@ -275,6 +289,11 @@ def _raise_stuck_incident(
     """
     from datetime import UTC, datetime
 
+    # Cards waiting on their own profile's concurrency cap are queued, not stuck.
+    capped = {tid for res in results if res is not None for tid, *_ in res.skipped_per_profile_capped}
+    ids = [tid for tid in _stuck_ids(board) if tid not in capped]
+    if not ids:
+        return
     last = conn.execute(
         "SELECT reported_incident, reported_ids, reported_at FROM dispatcher_stuck_episodes "
         "WHERE board = ?", (board,),
@@ -284,11 +303,6 @@ def _raise_stuck_incident(
         (last["reported_incident"],),
     ).fetchone():
         return
-    with _kbc.connect_closing(board=board) as source:
-        ids = [r["id"] for r in source.execute(
-            "SELECT id FROM tasks WHERE status IN ('ready', 'review') AND claim_lock IS NULL "
-            "AND COALESCE(idempotency_key, '') NOT LIKE 'dispatcher-stuck:%' ORDER BY id"
-        )]
     now = time.time()
     if (
         last["reported_ids"] is not None
@@ -302,7 +316,7 @@ def _raise_stuck_incident(
         conn, title=f"Incident: kanban dispatcher stuck ({board})",
         body=(f"Board: {board}\n{ticks} consecutive ticks with ready work and 0 spawns.\n"
               f"First stuck (UTC): {first}\n"
-              f"Stuck ready card ids: {', '.join(ids) or 'none remaining'}\n"
+              f"Stuck ready card ids: {', '.join(ids)}\n"
               f"Last tick held back: {held}\n"
               "Owner: olly. Diagnose dispatcher/profile health; preserve existing gates."),
         assignee="olly", created_by="dispatcher", workspace_kind="scratch",

@@ -9,6 +9,13 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as dispatch
 
 
+@pytest.fixture(autouse=True)
+def seed_card():
+    """One spawnable ready card: an episode with nothing to name raises nothing."""
+    with kbc.connect_closing() as conn:
+        return kb.create_task(conn, title="seed", assignee="default")
+
+
 def incidents():
     with kbc.connect_closing(kb.kanban_home() / "kanban.db") as conn:
         return conn.execute(
@@ -27,7 +34,7 @@ def tick(**kwargs):
 def test_threshold_and_no_duplicate():
     from datetime import UTC, datetime
     with kbc.connect_closing() as conn:
-        tid = kb.create_task(conn, title="waiting", assignee="olly")
+        tid = kb.create_task(conn, title="waiting", assignee="default")
     for _ in range(11):
         tick()
     assert incidents() == []
@@ -48,7 +55,7 @@ def test_threshold_and_no_duplicate():
 
 def ready_card(title):
     with kbc.connect_closing() as conn:
-        return kb.create_task(conn, title=title, assignee="olly")
+        return kb.create_task(conn, title=title, assignee="default")
 
 
 def close_incidents():
@@ -78,6 +85,18 @@ def test_own_spawn_does_not_reraise_the_same_stuck_card():
     assert len(incidents()) == 1
 
 
+def test_real_recovery_reports_a_relapse(seed_card):
+    ticks(12)
+    close_incidents()
+    with kbc.connect_closing() as conn, kbc.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='blocked' WHERE id = ?", (seed_card,))
+    ticks(1, ready_pending=False)
+    with kbc.connect_closing() as conn, kbc.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='ready' WHERE id = ?", (seed_card,))
+    ticks(12)
+    assert len(incidents()) == 2
+
+
 def test_open_incident_suppresses_a_new_stuck_card_until_closed():
     ready_card("held")
     ticks(12)
@@ -92,14 +111,50 @@ def test_open_incident_suppresses_a_new_stuck_card_until_closed():
     assert incidents()[0]["id"] not in incidents()[1]["body"]
 
 
-@pytest.mark.parametrize("result", [
-    dispatch.DispatchResult(capacity_full=True),
-    dispatch.DispatchResult(skipped_per_profile_capped=[("t_busy", "olly", 1)]),
-])
-def test_capacity_wait_is_not_stuck(result):
-    ready_card("queued behind running workers")
-    ticks(40, result=result)
+def test_capacity_wait_is_not_stuck():
+    ticks(40, result=dispatch.DispatchResult(capacity_full=True))
     assert incidents() == []
+
+
+def test_per_profile_cap_wait_is_not_stuck(seed_card):
+    ticks(40, result=dispatch.DispatchResult(skipped_per_profile_capped=[(seed_card, "default", 1)]))
+    assert incidents() == []
+
+
+def test_capped_cards_are_not_reported_as_stuck(seed_card):
+    held = ready_card("held")
+    ticks(12, result=dispatch.DispatchResult(
+        respawn_guarded=[(held, "active_pr")], skipped_per_profile_capped=[(seed_card, "default", 1)]))
+    assert held in incidents()[0]["body"] and seed_card not in incidents()[0]["body"]
+
+
+def test_incident_card_alone_raises_nothing(seed_card):
+    """A stuck project board's card must not make the main board look stuck."""
+    ticks(12)
+    with kbc.connect_closing() as conn, kbc.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='done' WHERE id = ?", (seed_card,))
+        conn.execute("UPDATE dispatcher_stuck_episodes SET ticks = 0, reported_incident = NULL, reported_ids = NULL")
+    ticks(30)
+    assert len(incidents()) == 1
+
+
+def test_unspawnable_cards_do_not_defeat_the_repeat_window():
+    ticks(12)
+    close_incidents()
+    with kbc.connect_closing() as conn:
+        kb.create_task(conn, title="terminal lane", assignee="orion-cc")
+        kb.create_task(conn, title="unrouted")
+    ticks(1, spawned=True)
+    ticks(30)
+    assert len(incidents()) == 1
+
+
+def test_false_empty_probe_keeps_the_repeat_window():
+    ticks(12)
+    close_incidents()
+    ticks(1, ready_pending=False)
+    ticks(30)
+    assert len(incidents()) == 1
 
 
 @pytest.mark.parametrize("caps", [dict(max_spawn=1), dict(max_in_progress=1)])
@@ -211,7 +266,7 @@ def fail_first_create(monkeypatch):
 def test_cli_callback_creates_incident(monkeypatch, fail_once):
     from hermes_cli import kanban_ops
     with kbc.connect_closing() as conn:
-        tid = kb.create_task(conn, title="waiting", assignee="olly")
+        tid = kb.create_task(conn, title="waiting", assignee="default")
     monkeypatch.setattr(dispatch, "has_spawnable_ready", lambda conn: True)
     if fail_once:
         fail_first_create(monkeypatch)
@@ -238,7 +293,7 @@ def test_threshold_override(monkeypatch, value, threshold):
 def test_project_incident_is_on_main_board(monkeypatch):
     kb.create_board("project")
     with kbc.connect_closing(board="project") as conn:
-        tid = kb.create_task(conn, title="project waiting", assignee="olly", board="project")
+        tid = kb.create_task(conn, title="project waiting", assignee="default", board="project")
     monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path("project")))
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "project")
     for _ in range(12):
@@ -263,7 +318,7 @@ def test_archived_incident_is_not_recreated():
     for _ in range(12):
         tick()
     with kbc.connect_closing() as conn, kbc.write_txn(conn):
-        conn.execute("UPDATE tasks SET status='archived'")
+        conn.execute("UPDATE tasks SET status='archived' WHERE idempotency_key LIKE 'dispatcher-stuck:%'")
     for _ in range(12):
         tick()
     assert len(incidents()) == 1
