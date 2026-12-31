@@ -46,6 +46,103 @@ def test_threshold_and_no_duplicate():
     assert len(incidents()) == 1
 
 
+def ready_card(title):
+    with kbc.connect_closing() as conn:
+        return kb.create_task(conn, title=title, assignee="olly")
+
+
+def close_incidents():
+    with kbc.connect_closing() as conn, kbc.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='done' WHERE idempotency_key LIKE 'dispatcher-stuck:%'")
+
+
+def ticks(n, result=None, **kwargs):
+    for _ in range(n):
+        dispatch.note_stuck_tick(
+            board="default", ready_pending=kwargs.get("ready_pending", True),
+            spawned=kwargs.get("spawned", False),
+            results=[result or dispatch.DispatchResult(respawn_guarded=[("t_wait", "active_pr")])],
+        )
+
+
+def test_own_spawn_does_not_reraise_the_same_stuck_card():
+    """The incident card's own spawn resets the episode; that must not loop."""
+    ready_card("held")
+    ticks(12)
+    ticks(1, spawned=True)
+    ticks(30)
+    assert len(incidents()) == 1
+    close_incidents()
+    ticks(1, spawned=True)
+    ticks(30)
+    assert len(incidents()) == 1
+
+
+def test_open_incident_suppresses_a_new_stuck_card_until_closed():
+    ready_card("held")
+    ticks(12)
+    newer = ready_card("also held")
+    ticks(1, spawned=True)
+    ticks(20)
+    assert len(incidents()) == 1
+    close_incidents()
+    ticks(1)
+    assert len(incidents()) == 2
+    assert newer in incidents()[1]["body"]
+    assert incidents()[0]["id"] not in incidents()[1]["body"]
+
+
+@pytest.mark.parametrize("result", [
+    dispatch.DispatchResult(capacity_full=True),
+    dispatch.DispatchResult(skipped_per_profile_capped=[("t_busy", "olly", 1)]),
+])
+def test_capacity_wait_is_not_stuck(result):
+    ready_card("queued behind running workers")
+    ticks(40, result=result)
+    assert incidents() == []
+
+
+@pytest.mark.parametrize("caps", [dict(max_spawn=1), dict(max_in_progress=1)])
+def test_dispatch_reports_capacity_full(caps):
+    ready_card("running")
+    with kbc.connect_closing() as conn, kbc.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='running', claim_lock='x'")
+    with kbc.connect_closing() as conn:
+        result = dispatch.DispatchResult()
+        may_spawn, _ = dispatch._tick_spawn_budget(
+            conn, result, max_spawn=caps.get("max_spawn"),
+            max_in_progress=caps.get("max_in_progress"), board="default")
+    assert (may_spawn, result.capacity_full) == (False, True)
+
+
+def test_busy_board_does_not_hide_a_stuck_board(monkeypatch):
+    from gateway import kanban_watchers as watchers
+    from gateway.kanban_watchers_dispatcher import _KanbanDispatcher
+    from hermes_cli.kanban_db_boards import create_board
+    create_board("busy")
+    class Runner(watchers.GatewayKanbanWatchersMixin):
+        _running = True
+        ticks = 0
+        def _kanban_dispatcher_boot(self):
+            return dict, kb, {}
+        async def _sleep_between_ticks(self, interval):
+            self.ticks += 1
+            self._running = self.ticks < 12
+    async def no_delay(*args):
+        return None
+    monkeypatch.setattr(watchers.asyncio, "sleep", no_delay)
+    monkeypatch.setattr(watchers, "_kanban_dispatch_allowed", lambda: True)
+    monkeypatch.setattr(watchers, "_resolve_auto_decompose_settings", lambda load: (False, 0))
+    monkeypatch.setattr(dispatch, "reap_worker_zombies", list)
+    monkeypatch.setattr(dispatch, "has_spawnable_ready", lambda conn: True)
+    monkeypatch.setattr(_KanbanDispatcher, "_board_slugs", lambda self: ["default", "busy"])
+    monkeypatch.setattr(_KanbanDispatcher, "tick_once_for_board", lambda self, slug: dispatch.DispatchResult(
+        spawned=[("t_x", "olly", "/w")] if slug == "busy" else []))
+    kb.init_db()
+    asyncio.run(Runner()._kanban_dispatcher_watcher())
+    assert [r["idempotency_key"].split(":")[1] for r in incidents()] == ["default"]
+
+
 @pytest.mark.parametrize("reset", [dict(spawned=True), dict(ready_pending=False), dict(paused=True)])
 def test_reset_then_new_episode(reset, monkeypatch):
     monkeypatch.setattr(dispatch.time, "time", lambda: 1000.0)
@@ -53,6 +150,8 @@ def test_reset_then_new_episode(reset, monkeypatch):
         tick()
     dispatch.note_stuck_tick(board="default", ready_pending=reset.get("ready_pending", True),
                              spawned=reset.get("spawned", False), paused=reset.get("paused", False))
+    close_incidents()
+    ready_card("newly stuck")
     for _ in range(11):
         tick()
     assert len(incidents()) == 1

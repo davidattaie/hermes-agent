@@ -30,7 +30,8 @@ checkpoint; their iteration warning remains opt-in.
 
 Both the embedded gateway dispatcher and standalone daemon retain their warning
 logs and escalate after **12 consecutive ticks** with pending ready work and no
-successful spawn. One incident per board/episode is created on the **main
+successful spawn on that board. Ticks where the only hold is a concurrency cap
+(busy workers) do not count. One incident per board/episode is created on the **main
 (`default`) board**, assigned to `olly`. It records the board, ready/review card
 ids, latest suppression reason, consecutive tick count, and first-stuck UTC ISO
 timestamp. Gateway detection retains its existing spawnable-ready/review probe;
@@ -47,6 +48,9 @@ using `dispatcher-stuck:<board>:<episode-start-epoch>` as the idempotency key.
 Further ticks, concurrent writers, restarts, and closing/archiving an incident
 do not create another incident in that episode. A successful spawn, empty ready
 queue, or paused dispatcher resets the episode; a later episode gets a new key.
+A new card is raised only after the board's previous incident is closed, and the
+same stuck cards are not reported again within 24 hours unless the ready queue
+emptied in between.
 A failed incident write is logged and retried on the next tick without stopping
 the dispatcher. This escalation does not unblock, reassign, or otherwise alter
 the held-back cards or their gates.

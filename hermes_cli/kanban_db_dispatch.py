@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -145,6 +146,9 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    capacity_full: bool = False
+    """True when a concurrency cap (``max_spawn`` / ``max_in_progress``) left no
+    slot this tick: queued work is waiting on healthy workers, not stuck."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -184,6 +188,17 @@ def describe_suppression(results: Iterable[Optional["DispatchResult"]]) -> str:
 
 
 STUCK_INCIDENT_THRESHOLD = 12
+# A closed incident is not raised again for the same stuck cards within this window.
+STUCK_INCIDENT_REPEAT_SECONDS = 86400
+
+
+def _capacity_wait(results: Iterable[Optional[DispatchResult]]) -> bool:
+    """True when every tick held work back only because workers are busy."""
+    seen = [res for res in results if res is not None]
+    return bool(seen) and all(
+        res.capacity_full or (res.skipped_per_profile_capped and not res.respawn_guarded)
+        for res in seen
+    )
 
 
 def note_stuck_tick(
@@ -193,34 +208,42 @@ def note_stuck_tick(
     """Persist health on the main board, escalating once per board/episode.
 
     ``HERMES_KANBAN_STUCK_INCIDENT_TICKS`` overrides the default 12 ticks.
+    A spawn, an empty queue, a pause or a pure capacity wait ends the episode.
+    Because the incident card's own spawn also ends it, a new card is raised
+    only once the previous one is closed, and not again for the same stuck
+    cards within 24 h unless the queue emptied in between.
     The episode and incident receipt commit atomically with card creation;
     BEGIN IMMEDIATE also serializes competing dispatcher processes. A failed
     write rolls back and is retried on a later tick, never escaping the loop.
     """
-    from datetime import UTC, datetime
-
     try:
         threshold = _positive_int(
             os.environ.get("HERMES_KANBAN_STUCK_INCIDENT_TICKS"), STUCK_INCIDENT_THRESHOLD,
         )
+        results = list(results)
+        recovered = not ready_pending and not paused
+        healthy = paused or spawned or not ready_pending or _capacity_wait(results)
         # Explicit machine-global main DB: never route incidents to an ambient
         # current board or a worker-pinned project DB.
         with _kbc.connect_closing(_kb.kanban_home() / "kanban.db") as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS dispatcher_stuck_episodes ("
                 "board TEXT PRIMARY KEY, started TEXT NOT NULL, ticks INTEGER NOT NULL, "
-                "incident_id TEXT)"
+                "incident_id TEXT, reported_incident TEXT, reported_ids TEXT, reported_at REAL)"
             )
+            select = "SELECT * FROM dispatcher_stuck_episodes WHERE board = ?"
+            if healthy:
+                row = conn.execute(select, (board,)).fetchone()
+                if row and (row["ticks"] or (recovered and row["reported_ids"] is not None)):
+                    forget = ", reported_ids = NULL" if recovered else ""
+                    with _kbc.write_txn(conn):
+                        conn.execute(
+                            f"UPDATE dispatcher_stuck_episodes SET ticks = 0, incident_id = NULL{forget} "
+                            "WHERE board = ?", (board,),
+                        )
+                return 0
             with _kbc.write_txn(conn):
-                row = conn.execute(
-                    "SELECT * FROM dispatcher_stuck_episodes WHERE board = ?", (board,),
-                ).fetchone()
-                if paused or spawned or not ready_pending:
-                    conn.execute(
-                        "UPDATE dispatcher_stuck_episodes SET ticks = 0, incident_id = NULL "
-                        "WHERE board = ?", (board,),
-                    )
-                    return 0
+                row = conn.execute(select, (board,)).fetchone()
                 if row and row["ticks"]:
                     started, ticks, incident_id = row["started"], row["ticks"] + 1, row["incident_id"]
                 else:
@@ -229,38 +252,68 @@ def note_stuck_tick(
                     epoch = max(time.time(), float(row["started"]) + 0.000001 if row else 0)
                     started, ticks, incident_id = f"{epoch:.6f}", 1, None
                 conn.execute(
-                    "INSERT INTO dispatcher_stuck_episodes VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(board) DO UPDATE SET started=excluded.started, "
+                    "INSERT INTO dispatcher_stuck_episodes (board, started, ticks, incident_id) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT(board) DO UPDATE SET started=excluded.started, "
                     "ticks=excluded.ticks, incident_id=excluded.incident_id",
                     (board, started, ticks, incident_id),
                 )
                 if ticks >= threshold and not incident_id:
-                    with _kbc.connect_closing(board=board) as source:
-                        ids = [r["id"] for r in source.execute(
-                            "SELECT id FROM tasks WHERE status IN ('ready', 'review') "
-                            "AND claim_lock IS NULL ORDER BY id"
-                        )]
-                    first = datetime.fromtimestamp(float(started), UTC).isoformat()
-                    held = describe_suppression(results) or "none reported"
-                    incident_id = _kb.create_task(
-                        conn, title=f"Incident: kanban dispatcher stuck ({board})",
-                        body=(f"Board: {board}\n{ticks} consecutive ticks with ready work and 0 spawns.\n"
-                              f"First stuck (UTC): {first}\n"
-                              f"Stuck ready card ids: {', '.join(ids) or 'none remaining'}\n"
-                              f"Last tick held back: {held}\n"
-                              "Owner: olly. Diagnose dispatcher/profile health; preserve existing gates."),
-                        assignee="olly", created_by="dispatcher", workspace_kind="scratch",
-                        board=_kb.DEFAULT_BOARD, initial_status="running",
-                        idempotency_key=f"dispatcher-stuck:{board}:{started}",
-                    )
-                    conn.execute(
-                        "UPDATE dispatcher_stuck_episodes SET incident_id = ? WHERE board = ?",
-                        (incident_id, board),
-                    )
+                    _raise_stuck_incident(conn, board, started, ticks, results)
                 return ticks
     except Exception:
         _kb._log.exception("kanban dispatcher: stuck incident update failed for board %s", board)
         return 0
+
+
+def _raise_stuck_incident(
+    conn: sqlite3.Connection, board: str, started: str, ticks: int,
+    results: list[Optional[DispatchResult]],
+) -> None:
+    """Create the episode's card unless it would repeat an earlier one.
+
+    Runs inside the caller's write transaction on the main board.
+    """
+    from datetime import UTC, datetime
+
+    last = conn.execute(
+        "SELECT reported_incident, reported_ids, reported_at FROM dispatcher_stuck_episodes "
+        "WHERE board = ?", (board,),
+    ).fetchone()
+    if last["reported_incident"] and conn.execute(
+        "SELECT 1 FROM tasks WHERE id = ? AND status NOT IN ('done', 'archived')",
+        (last["reported_incident"],),
+    ).fetchone():
+        return
+    with _kbc.connect_closing(board=board) as source:
+        ids = [r["id"] for r in source.execute(
+            "SELECT id FROM tasks WHERE status IN ('ready', 'review') AND claim_lock IS NULL "
+            "AND COALESCE(idempotency_key, '') NOT LIKE 'dispatcher-stuck:%' ORDER BY id"
+        )]
+    now = time.time()
+    if (
+        last["reported_ids"] is not None
+        and now - last["reported_at"] < STUCK_INCIDENT_REPEAT_SECONDS
+        and set(ids) <= set(json.loads(last["reported_ids"]))
+    ):
+        return
+    first = datetime.fromtimestamp(float(started), UTC).isoformat()
+    held = describe_suppression(results) or "none reported"
+    incident_id = _kb.create_task(
+        conn, title=f"Incident: kanban dispatcher stuck ({board})",
+        body=(f"Board: {board}\n{ticks} consecutive ticks with ready work and 0 spawns.\n"
+              f"First stuck (UTC): {first}\n"
+              f"Stuck ready card ids: {', '.join(ids) or 'none remaining'}\n"
+              f"Last tick held back: {held}\n"
+              "Owner: olly. Diagnose dispatcher/profile health; preserve existing gates."),
+        assignee="olly", created_by="dispatcher", workspace_kind="scratch",
+        board=_kb.DEFAULT_BOARD, initial_status="running",
+        idempotency_key=f"dispatcher-stuck:{board}:{started}",
+    )
+    conn.execute(
+        "UPDATE dispatcher_stuck_episodes SET incident_id = ?, reported_incident = ?, "
+        "reported_ids = ?, reported_at = ? WHERE board = ?",
+        (incident_id, incident_id, json.dumps(ids), now, board),
+    )
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -2303,12 +2356,14 @@ def _tick_spawn_budget(
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
+            result.capacity_full = True
             return False, None
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
+            result.capacity_full = True
             return False, None
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:

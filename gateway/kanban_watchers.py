@@ -312,11 +312,12 @@ class GatewayKanbanWatchersMixin:
                     for slug, res in results:
                         if res is None:  # Failed/quarantined ticks are not health observations.
                             continue
-                        board_ready = (ready_pending and not any_spawned
+                        # Judged per board: a busy board must not hide a stuck one.
+                        board_ready = (ready_pending
                                        and await _to_thread_process_service(dispatcher.ready_nonempty, slug))
                         await _to_thread_process_service(
                             partial(_kbd.note_stuck_tick, board=slug, ready_pending=board_ready,
-                                    spawned=any_spawned, results=[res]),
+                                    spawned=bool(res.spawned), results=[res]),
                         )
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
