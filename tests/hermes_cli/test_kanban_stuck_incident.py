@@ -128,6 +128,23 @@ def test_capped_cards_are_not_reported_as_stuck(seed_card):
     assert held in incidents()[0]["body"] and seed_card not in incidents()[0]["body"]
 
 
+def test_capped_ticks_do_not_bank_toward_a_later_locked_tick(seed_card):
+    ticks(100, result=dispatch.DispatchResult(skipped_per_profile_capped=[(seed_card, "default", 1)]))
+    ticks(1, result=dispatch.DispatchResult(skipped_locked=True))
+    assert incidents() == []
+
+
+def test_episode_starts_only_when_there_is_a_card_to_name(seed_card):
+    with kbc.connect_closing() as conn, kbc.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='done' WHERE id = ?", (seed_card,))
+    ticks(100)
+    ready_card("newly held")
+    ticks(11)
+    assert incidents() == []
+    ticks(1)
+    assert "12 consecutive ticks" in incidents()[0]["body"]
+
+
 def test_incident_card_alone_raises_nothing(seed_card):
     """A stuck project board's card must not make the main board look stuck."""
     ticks(12)
